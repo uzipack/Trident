@@ -1,0 +1,1575 @@
+- Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Settings Persistence Config
+local SETTINGS_FILE = "FTF_Utility_Settings.json"
+local canUseFS = (typeof(writefile) == "function") and (typeof(readfile) == "function") and (typeof(isfile) == "function")
+
+-- WalkSpeed & Safe Mode Configuration
+local targetWalkSpeed = 18
+local beastWalkSpeed = 18
+local safeModeSpeed = 18.2
+local safeModeRange = 50
+local DEFAULT_WALKSPEED = 16
+local IGNORED_GAME_SPEED = 17
+local wsEnabled = true
+local safeModeEnabled = false
+local isBeastNearby = false
+local gameOverrideSpeed = nil
+local lastSeenSpeed = nil
+
+-- Beast & Survivor Step-Over Configuration
+local beastStepEnabled = false
+local beastStepHeight = 3
+local survStepEnabled = false
+local survStepHeight = 3
+
+-- Auto Hack & Fullbright State
+local autoHackEnabled = false
+local fullbrightEnabled = false
+local savedLighting = nil
+local savedAtmospheres = {}
+local savedBlurs = {}
+
+-- ESP Configuration & State
+local ESPConfig = {
+	Player = {
+		Enabled = true,
+		Hue = 0.58, -- Cyan-blue
+		Color = Color3.fromHSV(0.58, 1, 1),
+	},
+	Beast = {
+		Enabled = true,
+		Hue = 0.00, -- Red
+		Color = Color3.fromHSV(0.00, 1, 1),
+	},
+	Computer = {
+		Enabled = true,
+		Hue = 0.28, -- Green
+		Color = Color3.fromHSV(0.28, 1, 1),
+	},
+	Exit = {
+		Enabled = true,
+		Hue = 0.16, -- Yellow-gold
+		Color = Color3.fromHSV(0.16, 1, 1),
+	},
+	FillTransparency = 0.85,
+	OutlineTransparency = 0
+}
+
+local playerHighlights = {}
+local beastHighlights = {}
+local computerHighlights = {}
+local computerScreenCache = setmetatable({}, { __mode = "k" })
+local exitHighlights = {}
+local connections = {}
+local isDestroyed = false
+local isMinimized = false
+local cachedMap = nil
+local lastStatusText = ""
+
+local EXPANDED_SIZE = UDim2.new(0, 250, 0, 356)
+local MINIMIZED_SIZE = UDim2.new(0, 250, 0, 32)
+
+local function trackConnection(conn)
+	table.insert(connections, conn)
+	return conn
+end
+
+-- Save / Load Helpers
+local function saveSettings()
+	if not canUseFS then return end
+	local payload = {
+		targetWalkSpeed = targetWalkSpeed,
+		beastWalkSpeed = beastWalkSpeed,
+		beastStepEnabled = beastStepEnabled,
+		beastStepHeight = beastStepHeight,
+		survStepEnabled = survStepEnabled,
+		survStepHeight = survStepHeight,
+		safeModeSpeed = safeModeSpeed,
+		safeModeRange = safeModeRange,
+		wsEnabled = wsEnabled,
+		safeModeEnabled = safeModeEnabled,
+		autoHackEnabled = autoHackEnabled,
+		fullbrightEnabled = fullbrightEnabled,
+		ESP = {
+			Player = { Enabled = ESPConfig.Player.Enabled, Hue = ESPConfig.Player.Hue },
+			Beast = { Enabled = ESPConfig.Beast.Enabled, Hue = ESPConfig.Beast.Hue },
+			Computer = { Enabled = ESPConfig.Computer.Enabled, Hue = ESPConfig.Computer.Hue },
+			Exit = { Enabled = ESPConfig.Exit.Enabled, Hue = ESPConfig.Exit.Hue },
+		}
+	}
+	pcall(function()
+		writefile(SETTINGS_FILE, HttpService:JSONEncode(payload))
+	end)
+end
+
+local function loadSettings()
+	if not canUseFS then return end
+	local okExists, exists = pcall(isfile, SETTINGS_FILE)
+	if not okExists or not exists then return end
+
+	local okRead, raw = pcall(readfile, SETTINGS_FILE)
+	if not okRead or type(raw) ~= "string" or raw == "" then return end
+
+	local okDecode, data = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not okDecode or type(data) ~= "table" then return end
+
+	if type(data.targetWalkSpeed) == "number" and data.targetWalkSpeed >= 0 then
+		targetWalkSpeed = data.targetWalkSpeed
+	end
+	if type(data.beastWalkSpeed) == "number" and data.beastWalkSpeed >= 0 then
+		beastWalkSpeed = data.beastWalkSpeed
+	end
+	if type(data.beastStepEnabled) == "boolean" then
+		beastStepEnabled = data.beastStepEnabled
+	end
+	if type(data.beastStepHeight) == "number" and data.beastStepHeight >= 0 then
+		beastStepHeight = data.beastStepHeight
+	end
+	if type(data.survStepEnabled) == "boolean" then
+		survStepEnabled = data.survStepEnabled
+	end
+	if type(data.survStepHeight) == "number" and data.survStepHeight >= 0 then
+		survStepHeight = data.survStepHeight
+	end
+	if type(data.safeModeSpeed) == "number" and data.safeModeSpeed >= 0 then
+		safeModeSpeed = data.safeModeSpeed
+	end
+	if type(data.safeModeRange) == "number" and data.safeModeRange >= 0 then
+		safeModeRange = data.safeModeRange
+	end
+	if type(data.wsEnabled) == "boolean" then
+		wsEnabled = data.wsEnabled
+	end
+	if type(data.safeModeEnabled) == "boolean" then
+		safeModeEnabled = data.safeModeEnabled
+	end
+	if type(data.autoHackEnabled) == "boolean" then
+		autoHackEnabled = data.autoHackEnabled
+	end
+	if type(data.fullbrightEnabled) == "boolean" then
+		fullbrightEnabled = data.fullbrightEnabled
+	end
+
+	if type(data.ESP) == "table" then
+		for key, entry in pairs(ESPConfig) do
+			local savedEntry = data.ESP[key]
+			if type(entry) == "table" and type(savedEntry) == "table" then
+				if type(savedEntry.Enabled) == "boolean" then
+					entry.Enabled = savedEntry.Enabled
+				end
+				if type(savedEntry.Hue) == "number" then
+					local h = math.clamp(savedEntry.Hue, 0, 1)
+					entry.Hue = h
+					entry.Color = Color3.fromHSV(h, 1, 1)
+				end
+			end
+		end
+	end
+end
+
+loadSettings()
+
+-- Create ScreenGui (CoreGui / gethui fallback if available, otherwise PlayerGui)
+local guiParent = nil
+if typeof(gethui) == "function" then
+	pcall(function() guiParent = gethui() end)
+end
+if not guiParent then
+	pcall(function()
+		local cg = game:GetService("CoreGui")
+		local test = Instance.new("Folder")
+		test.Parent = cg
+		test:Destroy()
+		guiParent = cg
+	end)
+end
+if not guiParent then
+	guiParent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local existingGui = guiParent:FindFirstChild("FTFMergedUtilityGui")
+if existingGui then
+	existingGui:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "FTFMergedUtilityGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = guiParent
+
+-- Main Frame
+local frame = Instance.new("Frame")
+frame.Size = EXPANDED_SIZE
+frame.Position = UDim2.new(0.5, -125, 0.12, 0)
+frame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.ClipsDescendants = true
+frame.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = frame
+
+-- Drag Bar (Top Header)
+local dragBar = Instance.new("TextButton")
+dragBar.Size = UDim2.new(1, -36, 0, 30)
+dragBar.Position = UDim2.new(0, 0, 0, 0)
+dragBar.BackgroundTransparency = 1
+dragBar.Text = ""
+dragBar.AutoButtonColor = false
+dragBar.Parent = frame
+
+-- Title Label
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -44, 0, 24)
+title.Position = UDim2.new(0, 8, 0, 4)
+title.BackgroundTransparency = 1
+title.Text = "Trident FTF"
+title.TextColor3 = Color3.fromRGB(240, 240, 240)
+title.TextSize = 13
+title.Font = Enum.Font.GothamBold
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = frame
+
+-- Minimize Button
+local minimizeBtn = Instance.new("TextButton")
+minimizeBtn.Size = UDim2.new(0, 24, 0, 22)
+minimizeBtn.Position = UDim2.new(1, -30, 0, 5)
+minimizeBtn.BackgroundColor3 = Color3.fromRGB(48, 48, 56)
+minimizeBtn.Text = "-"
+minimizeBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+minimizeBtn.TextSize = 15
+minimizeBtn.Font = Enum.Font.GothamBold
+minimizeBtn.Parent = frame
+
+local minBtnCorner = Instance.new("UICorner")
+minBtnCorner.CornerRadius = UDim.new(0, 5)
+minBtnCorner.Parent = minimizeBtn
+
+-- Scrollable Body Container
+local bodyScroll = Instance.new("ScrollingFrame")
+bodyScroll.Size = UDim2.new(1, 0, 1, -54)
+bodyScroll.Position = UDim2.new(0, 0, 0, 30)
+bodyScroll.BackgroundTransparency = 1
+bodyScroll.BorderSizePixel = 0
+bodyScroll.ScrollBarThickness = 4
+bodyScroll.ScrollBarImageColor3 = Color3.fromRGB(95, 95, 110)
+bodyScroll.CanvasSize = UDim2.new(0, 0, 0, 544)
+bodyScroll.Active = true
+bodyScroll.Parent = frame
+
+-- WalkSpeed Input TextBox
+local textBox = Instance.new("TextBox")
+textBox.Size = UDim2.new(0.48, -10, 0, 28)
+textBox.Position = UDim2.new(0, 8, 0, 2)
+textBox.BackgroundColor3 = Color3.fromRGB(42, 42, 48)
+textBox.Text = tostring(targetWalkSpeed)
+textBox.PlaceholderText = "Speed..."
+textBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+textBox.TextSize = 13
+textBox.Font = Enum.Font.Gotham
+textBox.ClearTextOnFocus = false
+textBox.Parent = bodyScroll
+
+local boxCorner = Instance.new("UICorner")
+boxCorner.CornerRadius = UDim.new(0, 6)
+boxCorner.Parent = textBox
+
+-- WalkSpeed Toggle Button
+local wsToggleBtn = Instance.new("TextButton")
+wsToggleBtn.Size = UDim2.new(0.52, -10, 0, 28)
+wsToggleBtn.Position = UDim2.new(0.48, 2, 0, 2)
+wsToggleBtn.BackgroundColor3 = wsEnabled and Color3.fromRGB(46, 160, 67) or Color3.fromRGB(140, 60, 60)
+wsToggleBtn.Text = wsEnabled and "WS: Active" or "WS: Paused"
+wsToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+wsToggleBtn.TextSize = 13
+wsToggleBtn.Font = Enum.Font.GothamBold
+wsToggleBtn.Parent = bodyScroll
+
+local wsBtnCorner = Instance.new("UICorner")
+wsBtnCorner.CornerRadius = UDim.new(0, 6)
+wsBtnCorner.Parent = wsToggleBtn
+
+-- Safe Mode Range Input TextBox
+local rangeBox = Instance.new("TextBox")
+rangeBox.Size = UDim2.new(0.22, -6, 0, 26)
+rangeBox.Position = UDim2.new(0, 8, 0, 36)
+rangeBox.BackgroundColor3 = Color3.fromRGB(42, 42, 48)
+rangeBox.Text = tostring(safeModeRange)
+rangeBox.PlaceholderText = "Rng"
+rangeBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+rangeBox.TextSize = 12
+rangeBox.Font = Enum.Font.Gotham
+rangeBox.ClearTextOnFocus = false
+rangeBox.Parent = bodyScroll
+
+local rangeCorner = Instance.new("UICorner")
+rangeCorner.CornerRadius = UDim.new(0, 6)
+rangeCorner.Parent = rangeBox
+
+-- Safe Mode Speed Input TextBox
+local safeSpeedBox = Instance.new("TextBox")
+safeSpeedBox.Size = UDim2.new(0.22, -6, 0, 26)
+safeSpeedBox.Position = UDim2.new(0.22, 4, 0, 36)
+safeSpeedBox.BackgroundColor3 = Color3.fromRGB(42, 42, 48)
+safeSpeedBox.Text = tostring(safeModeSpeed)
+safeSpeedBox.PlaceholderText = "Spd"
+safeSpeedBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+safeSpeedBox.TextSize = 12
+safeSpeedBox.Font = Enum.Font.Gotham
+safeSpeedBox.ClearTextOnFocus = false
+safeSpeedBox.Parent = bodyScroll
+
+local safeSpeedCorner = Instance.new("UICorner")
+safeSpeedCorner.CornerRadius = UDim.new(0, 6)
+safeSpeedCorner.Parent = safeSpeedBox
+
+-- Safe Mode Toggle Button
+local safeModeBtn = Instance.new("TextButton")
+safeModeBtn.Size = UDim2.new(0.56, -10, 0, 26)
+safeModeBtn.Position = UDim2.new(0.44, 0, 0, 36)
+safeModeBtn.BackgroundColor3 = safeModeEnabled and Color3.fromRGB(46, 160, 67) or Color3.fromRGB(140, 60, 60)
+safeModeBtn.Text = safeModeEnabled and "Safe: Active" or "Safe: Paused"
+safeModeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+safeModeBtn.TextSize = 12
+safeModeBtn.Font = Enum.Font.GothamBold
+safeModeBtn.Parent = bodyScroll
+
+local safeModeCorner = Instance.new("UICorner")
+safeModeCorner.CornerRadius = UDim.new(0, 6)
+safeModeCorner.Parent = safeModeBtn
+
+-- Beast WalkSpeed Label & Input TextBox
+local beastWsLabel = Instance.new("TextLabel")
+beastWsLabel.Size = UDim2.new(0.52, -10, 0, 26)
+beastWsLabel.Position = UDim2.new(0, 8, 0, 68)
+beastWsLabel.BackgroundTransparency = 1
+beastWsLabel.Text = "Beast WalkSpeed:"
+beastWsLabel.TextColor3 = Color3.fromRGB(210, 210, 220)
+beastWsLabel.TextSize = 12
+beastWsLabel.Font = Enum.Font.GothamBold
+beastWsLabel.TextXAlignment = Enum.TextXAlignment.Left
+beastWsLabel.Parent = bodyScroll
+
+local beastWsBox = Instance.new("TextBox")
+beastWsBox.Size = UDim2.new(0.48, -10, 0, 26)
+beastWsBox.Position = UDim2.new(0.52, 2, 0, 68)
+beastWsBox.BackgroundColor3 = Color3.fromRGB(42, 42, 48)
+beastWsBox.Text = tostring(beastWalkSpeed)
+beastWsBox.PlaceholderText = "Beast WS"
+beastWsBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+beastWsBox.TextSize = 12
+beastWsBox.Font = Enum.Font.Gotham
+beastWsBox.ClearTextOnFocus = false
+beastWsBox.Parent = bodyScroll
+
+local beastWsCorner = Instance.new("UICorner")
+beastWsCorner.CornerRadius = UDim.new(0, 6)
+beastWsCorner.Parent = beastWsBox
+
+-- Beast Step-Over Height Input & Toggle Switch
+local beastStepBox = Instance.new("TextBox")
+beastStepBox.Size = UDim2.new(0.26, -8, 0, 26)
+beastStepBox.Position = UDim2.new(0, 8, 0, 100)
+beastStepBox.BackgroundColor3 = Color3.fromRGB(42, 42, 48)
+beastStepBox.Text = tostring(beastStepHeight)
+beastStepBox.PlaceholderText = "Studs"
+beastStepBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+beastStepBox.TextSize = 12
+beastStepBox.Font = Enum.Font.Gotham
+beastStepBox.ClearTextOnFocus = false
+beastStepBox.Parent = bodyScroll
+
+local beastStepCorner = Instance.new("UICorner")
+beastStepCorner.CornerRadius = UDim.new(0, 6)
+beastStepCorner.Parent = beastStepBox
+
+local beastStepBtn = Instance.new("TextButton")
+beastStepBtn.Size = UDim2.new(0.74, -12, 0, 26)
+beastStepBtn.Position = UDim2.new(0.26, 2, 0, 100)
+beastStepBtn.BackgroundColor3 = beastStepEnabled and Color3.fromRGB(46, 160, 67) or Color3.fromRGB(140, 60, 60)
+beastStepBtn.Text = beastStepEnabled and "Beast Step: Active" or "Beast Step: Paused"
+beastStepBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+beastStepBtn.TextSize = 12
+beastStepBtn.Font = Enum.Font.GothamBold
+beastStepBtn.Parent = bodyScroll
+
+local beastStepBtnCorner = Instance.new("UICorner")
+beastStepBtnCorner.CornerRadius = UDim.new(0, 6)
+beastStepBtnCorner.Parent = beastStepBtn
+
+-- Survivor Step-Over Height Input & Toggle Switch
+local survStepBox = Instance.new("TextBox")
+survStepBox.Size = UDim2.new(0.26, -8, 0, 26)
+survStepBox.Position = UDim2.new(0, 8, 0, 132)
+survStepBox.BackgroundColor3 = Color3.fromRGB(42, 42, 48)
+survStepBox.Text = tostring(survStepHeight)
+survStepBox.PlaceholderText = "Studs"
+survStepBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+survStepBox.TextSize = 12
+survStepBox.Font = Enum.Font.Gotham
+survStepBox.ClearTextOnFocus = false
+survStepBox.Parent = bodyScroll
+
+local survStepCorner = Instance.new("UICorner")
+survStepCorner.CornerRadius = UDim.new(0, 6)
+survStepCorner.Parent = survStepBox
+
+local survStepBtn = Instance.new("TextButton")
+survStepBtn.Size = UDim2.new(0.74, -12, 0, 26)
+survStepBtn.Position = UDim2.new(0.26, 2, 0, 132)
+survStepBtn.BackgroundColor3 = survStepEnabled and Color3.fromRGB(46, 160, 67) or Color3.fromRGB(140, 60, 60)
+survStepBtn.Text = survStepEnabled and "Surv Step: Active" or "Surv Step: Paused"
+survStepBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+survStepBtn.TextSize = 12
+survStepBtn.Font = Enum.Font.GothamBold
+survStepBtn.Parent = bodyScroll
+
+local survStepBtnCorner = Instance.new("UICorner")
+survStepBtnCorner.CornerRadius = UDim.new(0, 6)
+survStepBtnCorner.Parent = survStepBtn
+
+-- Fullbright Toggle Button
+local fullbrightBtn = Instance.new("TextButton")
+fullbrightBtn.Size = UDim2.new(1, -18, 0, 26)
+fullbrightBtn.Position = UDim2.new(0, 8, 0, 164)
+fullbrightBtn.BackgroundColor3 = fullbrightEnabled and Color3.fromRGB(46, 160, 67) or Color3.fromRGB(140, 60, 60)
+fullbrightBtn.Text = fullbrightEnabled and "Fullbright: Active" or "Fullbright: Paused"
+fullbrightBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+fullbrightBtn.TextSize = 13
+fullbrightBtn.Font = Enum.Font.GothamBold
+fullbrightBtn.Parent = bodyScroll
+
+local fullbrightCorner = Instance.new("UICorner")
+fullbrightCorner.CornerRadius = UDim.new(0, 6)
+fullbrightCorner.Parent = fullbrightBtn
+
+-- Auto Hack Toggle Button
+local autoHackBtn = Instance.new("TextButton")
+autoHackBtn.Size = UDim2.new(1, -18, 0, 26)
+autoHackBtn.Position = UDim2.new(0, 8, 0, 196)
+autoHackBtn.BackgroundColor3 = autoHackEnabled and Color3.fromRGB(46, 160, 67) or Color3.fromRGB(140, 60, 60)
+autoHackBtn.Text = autoHackEnabled and "Auto Hack: Active" or "Auto Hack: Paused"
+autoHackBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+autoHackBtn.TextSize = 13
+autoHackBtn.Font = Enum.Font.GothamBold
+autoHackBtn.Parent = bodyScroll
+
+local autoHackCorner = Instance.new("UICorner")
+autoHackCorner.CornerRadius = UDim.new(0, 6)
+autoHackCorner.Parent = autoHackBtn
+
+-- Shared Rainbow Gradient Keypoints
+local RAINBOW_SEQUENCE = ColorSequence.new({
+	ColorSequenceKeypoint.new(0.00, Color3.fromHSV(0.00, 1, 1)),
+	ColorSequenceKeypoint.new(0.17, Color3.fromHSV(0.17, 1, 1)),
+	ColorSequenceKeypoint.new(0.33, Color3.fromHSV(0.33, 1, 1)),
+	ColorSequenceKeypoint.new(0.50, Color3.fromHSV(0.50, 1, 1)),
+	ColorSequenceKeypoint.new(0.67, Color3.fromHSV(0.67, 1, 1)),
+	ColorSequenceKeypoint.new(0.83, Color3.fromHSV(0.83, 1, 1)),
+	ColorSequenceKeypoint.new(1.00, Color3.fromHSV(1.00, 1, 1))
+})
+
+-- Helper to build Toggle + Color Label + Preview + HSV Slider Section
+local activeSliderCallback = nil
+local isDraggingFrame = false
+local dragStartPos = nil
+local frameStartPos = nil
+
+local function updateDraggedFrame(inputPosition)
+	if not isDraggingFrame or not dragStartPos or not frameStartPos or isDestroyed then return end
+	local delta = inputPosition - dragStartPos
+	local parentSize = screenGui.AbsoluteSize
+	local frameSize = frame.AbsoluteSize
+	local newX = math.clamp(frameStartPos.X + delta.X, 0, math.max(0, parentSize.X - frameSize.X))
+	local newY = math.clamp(frameStartPos.Y + delta.Y, 0, math.max(0, parentSize.Y - frameSize.Y))
+	frame.Position = UDim2.fromOffset(newX, newY)
+end
+
+trackConnection(dragBar.InputBegan:Connect(function(input)
+	if isDestroyed or activeSliderCallback then return end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		isDraggingFrame = true
+		dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+		local absPos = frame.AbsolutePosition
+		frameStartPos = Vector2.new(absPos.X, absPos.Y)
+	end
+end))
+
+local function createESPSection(yOffset, toggleText, labelText, configEntry, onUpdate)
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Size = UDim2.new(1, -18, 0, 26)
+	toggleBtn.Position = UDim2.new(0, 8, 0, yOffset)
+	toggleBtn.BackgroundColor3 = configEntry.Enabled and Color3.fromRGB(46, 160, 67) or Color3.fromRGB(140, 60, 60)
+	toggleBtn.Text = toggleText .. (configEntry.Enabled and ": Active" or ": Paused")
+	toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	toggleBtn.TextSize = 13
+	toggleBtn.Font = Enum.Font.GothamBold
+	toggleBtn.Parent = bodyScroll
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 6)
+	btnCorner.Parent = toggleBtn
+
+	local colorLabel = Instance.new("TextLabel")
+	colorLabel.Size = UDim2.new(1, -46, 0, 16)
+	colorLabel.Position = UDim2.new(0, 8, 0, yOffset + 30)
+	colorLabel.BackgroundTransparency = 1
+	colorLabel.Text = labelText
+	colorLabel.TextColor3 = Color3.fromRGB(210, 210, 220)
+	colorLabel.TextSize = 12
+	colorLabel.Font = Enum.Font.GothamBold
+	colorLabel.TextXAlignment = Enum.TextXAlignment.Left
+	colorLabel.Parent = bodyScroll
+
+	local colorPreview = Instance.new("Frame")
+	colorPreview.Size = UDim2.new(0, 24, 0, 14)
+	colorPreview.Position = UDim2.new(1, -34, 0, yOffset + 31)
+	colorPreview.BackgroundColor3 = configEntry.Color
+	colorPreview.BorderSizePixel = 0
+	colorPreview.Parent = bodyScroll
+
+	local previewCorner = Instance.new("UICorner")
+	previewCorner.CornerRadius = UDim.new(0, 4)
+	previewCorner.Parent = colorPreview
+
+	local sliderTrack = Instance.new("TextButton")
+	sliderTrack.Size = UDim2.new(1, -18, 0, 14)
+	sliderTrack.Position = UDim2.new(0, 8, 0, yOffset + 50)
+	sliderTrack.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	sliderTrack.BorderSizePixel = 0
+	sliderTrack.Text = ""
+	sliderTrack.AutoButtonColor = false
+	sliderTrack.Parent = bodyScroll
+
+	local trackCorner = Instance.new("UICorner")
+	trackCorner.CornerRadius = UDim.new(0, 6)
+	trackCorner.Parent = sliderTrack
+
+	local rainbowGradient = Instance.new("UIGradient")
+	rainbowGradient.Color = RAINBOW_SEQUENCE
+	rainbowGradient.Parent = sliderTrack
+
+	local sliderKnob = Instance.new("Frame")
+	sliderKnob.Size = UDim2.new(0, 8, 1, 4)
+	sliderKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+	sliderKnob.Position = UDim2.new(configEntry.Hue, 0, 0.5, 0)
+	sliderKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	sliderKnob.BorderSizePixel = 0
+	sliderKnob.Parent = sliderTrack
+
+	local knobCorner = Instance.new("UICorner")
+	knobCorner.CornerRadius = UDim.new(0, 4)
+	knobCorner.Parent = sliderKnob
+
+	local knobStroke = Instance.new("UIStroke")
+	knobStroke.Color = Color3.fromRGB(20, 20, 24)
+	knobStroke.Thickness = 1.5
+	knobStroke.Parent = sliderKnob
+
+	local lastHue = configEntry.Hue
+	local function updateHue(hue)
+		local clamped = math.clamp(hue, 0, 1)
+		if math.abs(clamped - lastHue) < 0.002 then return end
+		lastHue = clamped
+		configEntry.Hue = clamped
+		local newColor = Color3.fromHSV(clamped, 1, 1)
+		configEntry.Color = newColor
+		colorPreview.BackgroundColor3 = newColor
+		sliderKnob.Position = UDim2.new(clamped, 0, 0.5, 0)
+		onUpdate(newColor)
+	end
+
+	local function handleInput(inputPosition)
+		local absPos = sliderTrack.AbsolutePosition.X
+		local absSize = sliderTrack.AbsoluteSize.X
+		if absSize <= 0 then return end
+		updateHue((inputPosition.X - absPos) / absSize)
+	end
+
+	trackConnection(sliderTrack.InputBegan:Connect(function(input)
+		if isDestroyed then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			isDraggingFrame = false
+			activeSliderCallback = handleInput
+			handleInput(input.Position)
+		end
+	end))
+
+	trackConnection(toggleBtn.MouseButton1Click:Connect(function()
+		if isDestroyed then return end
+		configEntry.Enabled = not configEntry.Enabled
+		if configEntry.Enabled then
+			toggleBtn.Text = toggleText .. ": Active"
+			toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+		else
+			toggleBtn.Text = toggleText .. ": Paused"
+			toggleBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+		end
+		onUpdate(configEntry.Color)
+		saveSettings()
+	end))
+
+	return toggleBtn
+end
+
+-- Global Drag & Slider Listener (Mouse + Touch)
+trackConnection(UserInputService.InputChanged:Connect(function(input)
+	if isDestroyed then return end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		if activeSliderCallback then
+			activeSliderCallback(input.Position)
+		elseif isDraggingFrame then
+			updateDraggedFrame(Vector2.new(input.Position.X, input.Position.Y))
+		end
+	end
+end))
+
+trackConnection(UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if isDraggingFrame then
+			isDraggingFrame = false
+			dragStartPos = nil
+			frameStartPos = nil
+		end
+		if activeSliderCallback then
+			activeSliderCallback = nil
+			saveSettings()
+		end
+	end
+end))
+
+-- Highlight Management Helpers
+local function createOrUpdateHighlight(storageTable, target, name, color)
+	if isDestroyed or not target or not target.Parent then return end
+	local hl = storageTable[target]
+	if not hl or not hl.Parent then
+		hl = Instance.new("Highlight")
+		hl.Name = name
+		hl.Adornee = target
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.Parent = target
+		storageTable[target] = hl
+	end
+	if hl.FillColor ~= color then
+		hl.FillColor = color
+		hl.OutlineColor = color
+	end
+	if hl.FillTransparency ~= ESPConfig.FillTransparency then
+		hl.FillTransparency = ESPConfig.FillTransparency
+	end
+	if hl.OutlineTransparency ~= ESPConfig.OutlineTransparency then
+		hl.OutlineTransparency = ESPConfig.OutlineTransparency
+	end
+end
+
+local function removeHighlightFromTable(storageTable, target)
+	local hl = storageTable[target]
+	if hl then
+		pcall(function() hl:Destroy() end)
+		storageTable[target] = nil
+	end
+end
+
+local function clearHighlightTable(storageTable)
+	for target, _ in pairs(storageTable) do
+		removeHighlightFromTable(storageTable, target)
+	end
+end
+
+-- Role & Cached Map Detection
+local function isPlayerBeast(player)
+	local stats = player:FindFirstChild("TempPlayerStatsModule")
+	if stats then
+		local isBeast = stats:FindFirstChild("IsBeast")
+		if isBeast and isBeast:IsA("BoolValue") then
+			return isBeast.Value
+		end
+	end
+	local char = player.Character
+	if char and (char:FindFirstChild("Hammer") or char:FindFirstChild("BeastPowers")) then
+		return true
+	end
+	return false
+end
+
+local function getBeastWalkSpeed()
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and isPlayerBeast(player) then
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				return math.floor(hum.WalkSpeed * 10) / 10
+			end
+		end
+	end
+	return nil
+end
+
+local function getCurrentMap()
+	if cachedMap and cachedMap.Parent then
+		return cachedMap
+	end
+	local currentMapVal = ReplicatedStorage:FindFirstChild("CurrentMap")
+	if currentMapVal and currentMapVal:IsA("ObjectValue") and currentMapVal.Value and currentMapVal.Value.Parent then
+		cachedMap = currentMapVal.Value
+		return cachedMap
+	end
+	for _, child in ipairs(Workspace:GetChildren()) do
+		if child:IsA("Model") and child:FindFirstChild("ComputerTable") then
+			cachedMap = child
+			return cachedMap
+		end
+	end
+	cachedMap = nil
+	return nil
+end
+
+-- Computer Green Screen Detection (Cached Screen Part Lookup)
+local function isGreenShade(color)
+	local r, g, b = color.R, color.G, color.B
+	local maxChannel = math.max(r, g, b)
+	local minChannel = math.min(r, g, b)
+	return g > 0.15
+		and g > (r + 0.08)
+		and g > (b + 0.08)
+		and (maxChannel - minChannel) > 0.12
+end
+
+local function getScreenPart(computerModel)
+	local cached = computerScreenCache[computerModel]
+	if cached and cached.Parent then
+		return cached
+	end
+	for _, desc in ipairs(computerModel:GetDescendants()) do
+		if desc:IsA("BasePart") and (desc.Name == "Screen" or desc.Name:lower():find("screen")) then
+			computerScreenCache[computerModel] = desc
+			return desc
+		end
+	end
+	return nil
+end
+
+local function getComputerESPColor(computerModel)
+	local screenPart = getScreenPart(computerModel)
+	if screenPart then
+		local c = screenPart.Color
+		if isGreenShade(c) then
+			return c
+		end
+	end
+	return ESPConfig.Computer.Color
+end
+
+-- Refresh Functions
+local function refreshPlayersAndBeastESP()
+	if isDestroyed then return end
+
+	if not ESPConfig.Player.Enabled then
+		clearHighlightTable(playerHighlights)
+	end
+	if not ESPConfig.Beast.Enabled then
+		clearHighlightTable(beastHighlights)
+	end
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == LocalPlayer then continue end
+		local char = player.Character
+		if not char or not char.Parent then continue end
+
+		if isPlayerBeast(player) then
+			removeHighlightFromTable(playerHighlights, char)
+			if ESPConfig.Beast.Enabled then
+				createOrUpdateHighlight(beastHighlights, char, "FTF_BeastHighlight", ESPConfig.Beast.Color)
+			end
+		else
+			removeHighlightFromTable(beastHighlights, char)
+			if ESPConfig.Player.Enabled then
+				createOrUpdateHighlight(playerHighlights, char, "FTF_PlayerHighlight", ESPConfig.Player.Color)
+			end
+		end
+	end
+end
+
+local function refreshComputerESP()
+	if isDestroyed then return end
+
+	if not ESPConfig.Computer.Enabled then
+		clearHighlightTable(computerHighlights)
+		return
+	end
+
+	local map = getCurrentMap()
+	if not map then
+		clearHighlightTable(computerHighlights)
+		return
+	end
+
+	local validComputers = {}
+	for _, obj in ipairs(map:GetChildren()) do
+		if obj.Name == "ComputerTable" and obj:IsA("Model") then
+			validComputers[obj] = true
+			createOrUpdateHighlight(computerHighlights, obj, "FTF_ComputerHighlight", getComputerESPColor(obj))
+		end
+	end
+
+	for comp, _ in pairs(computerHighlights) do
+		if not validComputers[comp] or not comp.Parent then
+			removeHighlightFromTable(computerHighlights, comp)
+		end
+	end
+end
+
+local function refreshExitESP()
+	if isDestroyed then return end
+
+	if not ESPConfig.Exit.Enabled then
+		clearHighlightTable(exitHighlights)
+		return
+	end
+
+	local map = getCurrentMap()
+	local searchRoot = map or Workspace
+	local validExits = {}
+
+	for _, obj in ipairs(searchRoot:GetChildren()) do
+		if obj:IsA("Model") and obj.Name == "ExitDoor" then
+			validExits[obj] = true
+			createOrUpdateHighlight(exitHighlights, obj, "FTF_ExitHighlight", ESPConfig.Exit.Color)
+		end
+	end
+
+	if next(validExits) == nil then
+		for _, obj in ipairs(searchRoot:GetDescendants()) do
+			if obj:IsA("Model") and obj.Name == "ExitDoor" then
+				validExits[obj] = true
+				createOrUpdateHighlight(exitHighlights, obj, "FTF_ExitHighlight", ESPConfig.Exit.Color)
+			end
+		end
+	end
+
+	for exitObj, _ in pairs(exitHighlights) do
+		if not validExits[exitObj] or not exitObj.Parent then
+			removeHighlightFromTable(exitHighlights, exitObj)
+		end
+	end
+end
+
+-- Build the 4 ESP Sections (shifted down for Beast Step & Surv Step rows)
+createESPSection(230, "Player ESP", "Player ESP Color", ESPConfig.Player, function()
+	refreshPlayersAndBeastESP()
+end)
+
+createESPSection(306, "Beast ESP", "Beast ESP Color", ESPConfig.Beast, function()
+	refreshPlayersAndBeastESP()
+end)
+
+createESPSection(382, "Computer ESP", "Computer ESP Color", ESPConfig.Computer, function()
+	refreshComputerESP()
+end)
+
+createESPSection(458, "Exit ESP", "Exit ESP Color", ESPConfig.Exit, function()
+	refreshExitESP()
+end)
+
+-- Status Footer
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 20)
+statusLabel.Position = UDim2.new(0, 8, 1, -24)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Target: " .. targetWalkSpeed .. " | Cur: 16 | Beast: --"
+statusLabel.TextColor3 = Color3.fromRGB(165, 165, 175)
+statusLabel.TextSize = 11
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = frame
+
+-- Minimize Toggle Function
+local function setMinimized(state)
+	isMinimized = state
+	if isMinimized then
+		frame.Size = MINIMIZED_SIZE
+		minimizeBtn.Text = "+"
+		bodyScroll.Visible = false
+		statusLabel.Visible = false
+	else
+		frame.Size = EXPANDED_SIZE
+		minimizeBtn.Text = "-"
+		bodyScroll.Visible = true
+		statusLabel.Visible = true
+	end
+end
+
+trackConnection(minimizeBtn.MouseButton1Click:Connect(function()
+	if isDestroyed then return end
+	setMinimized(not isMinimized)
+end))
+
+-- Fullbright, Fog & Blur Removal Helpers (Capture Original Lighting Once)
+local function captureAtmosphereSnapshot(atmo)
+	if not savedAtmospheres[atmo] then
+		savedAtmospheres[atmo] = {
+			Density = atmo.Density,
+			Haze = atmo.Haze,
+			Glare = atmo.Glare,
+		}
+	end
+end
+
+local function clearFogOnAtmospheres()
+	for _, desc in ipairs(Lighting:GetDescendants()) do
+		if desc:IsA("Atmosphere") then
+			captureAtmosphereSnapshot(desc)
+			desc.Density = 0
+			desc.Haze = 0
+			desc.Glare = 0
+		end
+	end
+end
+
+local function captureBlurSnapshot(blur)
+	if not savedBlurs[blur] then
+		savedBlurs[blur] = {
+			Enabled = blur.Enabled,
+			Size = blur.Size,
+		}
+	end
+end
+
+local function disableBlurEffects()
+	for _, desc in ipairs(Lighting:GetDescendants()) do
+		if desc:IsA("BlurEffect") then
+			captureBlurSnapshot(desc)
+			desc.Enabled = false
+			desc.Size = 0
+		end
+	end
+end
+
+local function captureLightingSnapshot()
+	if savedLighting then return end
+	savedLighting = {
+		Brightness = Lighting.Brightness,
+		ClockTime = Lighting.ClockTime,
+		FogEnd = Lighting.FogEnd,
+		FogStart = Lighting.FogStart,
+		FogColor = Lighting.FogColor,
+		GlobalShadows = Lighting.GlobalShadows,
+		Ambient = Lighting.Ambient,
+		OutdoorAmbient = Lighting.OutdoorAmbient,
+	}
+end
+
+local function enforceFullbright()
+	pcall(function()
+		Lighting.Brightness = 2
+		Lighting.ClockTime = 14
+		Lighting.FogStart = 1e6
+		Lighting.FogEnd = 1e6
+		Lighting.GlobalShadows = false
+		Lighting.Ambient = Color3.fromRGB(180, 180, 180)
+		Lighting.OutdoorAmbient = Color3.fromRGB(180, 180, 180)
+		clearFogOnAtmospheres()
+		disableBlurEffects()
+	end)
+end
+
+local function applyFullbright()
+	captureLightingSnapshot()
+	enforceFullbright()
+end
+
+local function restoreLighting()
+	local snapshot = savedLighting
+	savedLighting = nil
+	if snapshot then
+		pcall(function()
+			Lighting.Brightness = snapshot.Brightness
+			Lighting.ClockTime = snapshot.ClockTime
+			Lighting.FogStart = snapshot.FogStart
+			Lighting.FogEnd = snapshot.FogEnd
+			Lighting.FogColor = snapshot.FogColor
+			Lighting.GlobalShadows = snapshot.GlobalShadows
+			Lighting.Ambient = snapshot.Ambient
+			Lighting.OutdoorAmbient = snapshot.OutdoorAmbient
+		end)
+	end
+	for atmo, snap in pairs(savedAtmospheres) do
+		if atmo and atmo.Parent then
+			pcall(function()
+				atmo.Density = snap.Density
+				atmo.Haze = snap.Haze
+				atmo.Glare = snap.Glare
+			end)
+		end
+		savedAtmospheres[atmo] = nil
+	end
+	for blur, snap in pairs(savedBlurs) do
+		if blur and blur.Parent then
+			pcall(function()
+				blur.Size = snap.Size
+				blur.Enabled = snap.Enabled
+			end)
+		end
+		savedBlurs[blur] = nil
+	end
+end
+
+trackConnection(Lighting.DescendantAdded:Connect(function(desc)
+	if isDestroyed or not fullbrightEnabled then return end
+	if desc:IsA("Atmosphere") then
+		pcall(function()
+			captureAtmosphereSnapshot(desc)
+			desc.Density = 0
+			desc.Haze = 0
+			desc.Glare = 0
+		end)
+	elseif desc:IsA("BlurEffect") then
+		pcall(function()
+			captureBlurSnapshot(desc)
+			desc.Enabled = false
+			desc.Size = 0
+		end)
+	end
+end))
+
+if fullbrightEnabled then
+	applyFullbright()
+end
+
+-- Auto Hack Lookup & Loop
+local cachedRemoteEvent = nil
+
+local function findHackRemoteEvent()
+	if cachedRemoteEvent and cachedRemoteEvent.Parent then
+		return cachedRemoteEvent
+	end
+	local direct = ReplicatedStorage:FindFirstChild("RemoteEvent")
+	if direct and direct:IsA("RemoteEvent") then
+		cachedRemoteEvent = direct
+		return direct
+	end
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		if desc:IsA("RemoteEvent") and desc.Name == "RemoteEvent" then
+			cachedRemoteEvent = desc
+			return desc
+		end
+	end
+	cachedRemoteEvent = nil
+	return nil
+end
+
+task.spawn(function()
+	while not isDestroyed do
+		if autoHackEnabled then
+			local remote = findHackRemoteEvent()
+			if remote then
+				local ok = pcall(function()
+					remote:FireServer("SetPlayerMinigameResult", true)
+				end)
+				if not ok then
+					cachedRemoteEvent = nil
+				end
+			end
+		end
+		task.wait(0.25)
+	end
+end)
+
+-- Player Cleanup Hooks
+trackConnection(Players.PlayerRemoving:Connect(function(player)
+	if player.Character then
+		removeHighlightFromTable(playerHighlights, player.Character)
+		removeHighlightFromTable(beastHighlights, player.Character)
+	end
+end))
+
+-- WalkSpeed & Safe Mode Functions
+local function getHumanoid()
+	local character = LocalPlayer.Character
+	return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRootPart(character)
+	if not character then return nil end
+	return character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+end
+
+-- Role-Based Step-Over Helper (Steps over obstacles up to maxHeight studs)
+local stepRayParams = RaycastParams.new()
+stepRayParams.FilterType = Enum.RaycastFilterType.Exclude
+stepRayParams.IgnoreWater = true
+
+local function tryRoleStepOver(character, humanoid, rootPart)
+	if isDestroyed or not character or not humanoid or not rootPart then return end
+
+	local isBeast = isPlayerBeast(LocalPlayer)
+	local activeEnabled = isBeast and beastStepEnabled or survStepEnabled
+	local maxHeight = isBeast and beastStepHeight or survStepHeight
+
+	if not activeEnabled or maxHeight <= 0 then return end
+
+	local moveDir = humanoid.MoveDirection
+	if moveDir.Magnitude < 0.1 then return end
+
+	local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if flatDir.Magnitude < 0.05 then return end
+	flatDir = flatDir.Unit
+
+	local footY = rootPart.Position.Y - (humanoid.HipHeight + rootPart.Size.Y * 0.5)
+	local lookDist = 2.6
+	local checkOrigin = Vector3.new(rootPart.Position.X, footY + 0.35, rootPart.Position.Z)
+
+	stepRayParams.FilterDescendantsInstances = { character, screenGui }
+
+	-- Cast a short horizontal ray at ankle height to detect an obstacle ahead
+	local frontHit = Workspace:Raycast(checkOrigin, flatDir * lookDist, stepRayParams)
+	if not frontHit then return end
+
+	-- Measure obstacle height above current feet using a downward ray from above the step threshold
+	local maxStepTopY = footY + maxHeight + 0.4
+	local probePos = Vector3.new(frontHit.Position.X, maxStepTopY, frontHit.Position.Z) + flatDir * 0.35
+	local downHit = Workspace:Raycast(probePos, Vector3.new(0, -(maxHeight + 0.5), 0), stepRayParams)
+	if not downHit then return end
+
+	local obstacleHeight = downHit.Position.Y - footY
+	if obstacleHeight > 0.35 and obstacleHeight <= maxHeight then
+		-- Verify head clearance above the obstacle top
+		local clearHit = Workspace:Raycast(
+			Vector3.new(rootPart.Position.X, rootPart.Position.Y + 1.5, rootPart.Position.Z),
+			flatDir * (lookDist + 0.5),
+			stepRayParams
+		)
+		if not clearHit then
+			local targetY = downHit.Position.Y + humanoid.HipHeight + (rootPart.Size.Y * 0.5) + 0.15
+			local targetPos = Vector3.new(
+				rootPart.Position.X + flatDir.X * 0.65,
+				math.max(rootPart.Position.Y, targetY),
+				rootPart.Position.Z + flatDir.Z * 0.65
+			)
+			rootPart.CFrame = CFrame.lookAt(targetPos, targetPos + flatDir)
+			rootPart.AssemblyLinearVelocity = Vector3.new(
+				flatDir.X * math.max(humanoid.WalkSpeed, 16),
+				math.max(rootPart.AssemblyLinearVelocity.Y, 0),
+				flatDir.Z * math.max(humanoid.WalkSpeed, 16)
+			)
+		end
+	end
+end
+
+local function updateSafeModeButtonLabel()
+	safeModeBtn.Text = safeModeEnabled and "Safe: Active" or "Safe: Paused"
+end
+
+local function checkBeastProximity()
+	if not safeModeEnabled then
+		return false
+	end
+	local myRoot = getRootPart(LocalPlayer.Character)
+	if not myRoot then
+		return false
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == LocalPlayer then continue end
+		if isPlayerBeast(player) then
+			local beastRoot = getRootPart(player.Character)
+			if beastRoot then
+				local dist = (beastRoot.Position - myRoot.Position).Magnitude
+				if dist <= safeModeRange then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function getActiveTargetSpeed()
+	if LocalPlayer and isPlayerBeast(LocalPlayer) then
+		return beastWalkSpeed
+	end
+	if safeModeEnabled and isBeastNearby then
+		return safeModeSpeed
+	end
+	return targetWalkSpeed
+end
+
+local function setSpeed(humanoid, speed)
+	if not humanoid or isDestroyed then return end
+	if math.abs(humanoid.WalkSpeed - speed) > 0.05 then
+		humanoid.WalkSpeed = speed
+	end
+	lastSeenSpeed = speed
+end
+
+local function stepWalkSpeed(humanoid)
+	if isDestroyed or not wsEnabled or not humanoid then return end
+
+	local activeSpeed = getActiveTargetSpeed()
+	local current = humanoid.WalkSpeed
+
+	if lastSeenSpeed ~= nil and current ~= lastSeenSpeed then
+		if current == IGNORED_GAME_SPEED then
+			gameOverrideSpeed = nil
+			setSpeed(humanoid, activeSpeed)
+			return
+		elseif current ~= activeSpeed and current ~= DEFAULT_WALKSPEED then
+			gameOverrideSpeed = current
+			lastSeenSpeed = current
+			return
+		elseif current == DEFAULT_WALKSPEED then
+			gameOverrideSpeed = nil
+			setSpeed(humanoid, activeSpeed)
+			return
+		end
+	end
+
+	if current == IGNORED_GAME_SPEED then
+		gameOverrideSpeed = nil
+		setSpeed(humanoid, activeSpeed)
+		return
+	end
+
+	if gameOverrideSpeed ~= nil then
+		if math.abs(current - gameOverrideSpeed) > 0.05 then
+			gameOverrideSpeed = nil
+		else
+			lastSeenSpeed = current
+			return
+		end
+	end
+
+	if math.abs(current - activeSpeed) > 0.05 then
+		setSpeed(humanoid, activeSpeed)
+	else
+		lastSeenSpeed = current
+	end
+end
+
+-- Unified Killswitch Teardown
+local function destroyAll()
+	if isDestroyed then return end
+	isDestroyed = true
+	isDraggingFrame = false
+	saveSettings()
+	wsEnabled = false
+	beastStepEnabled = false
+	survStepEnabled = false
+	safeModeEnabled = false
+	isBeastNearby = false
+	fullbrightEnabled = false
+	autoHackEnabled = false
+	ESPConfig.Player.Enabled = false
+	ESPConfig.Beast.Enabled = false
+	ESPConfig.Computer.Enabled = false
+	ESPConfig.Exit.Enabled = false
+	gameOverrideSpeed = nil
+	cachedMap = nil
+
+	for _, conn in ipairs(connections) do
+		if conn and conn.Connected then
+			pcall(function() conn:Disconnect() end)
+		end
+	end
+	table.clear(connections)
+
+	clearHighlightTable(playerHighlights)
+	clearHighlightTable(beastHighlights)
+	clearHighlightTable(computerHighlights)
+	clearHighlightTable(exitHighlights)
+	restoreLighting()
+
+	local humanoid = getHumanoid()
+	if humanoid then
+		pcall(function()
+			humanoid.WalkSpeed = DEFAULT_WALKSPEED
+		end)
+	end
+
+	if screenGui then
+		pcall(function()
+			screenGui:Destroy()
+		end)
+	end
+end
+
+-- Backslash (\) Key Killswitch
+trackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessedEvent)
+	if isDestroyed or gameProcessedEvent then return end
+	if input.KeyCode == Enum.KeyCode.BackSlash then
+		destroyAll()
+	end
+end))
+
+-- Chat ("\kill") Killswitch
+if LocalPlayer then
+	trackConnection(LocalPlayer.Chatted:Connect(function(message)
+		if isDestroyed then return end
+		if message:lower() == "\\kill" then
+			destroyAll()
+		end
+	end))
+end
+
+-- WalkSpeed TextBox Input
+trackConnection(textBox.FocusLost:Connect(function()
+	if isDestroyed then return end
+	local num = tonumber(textBox.Text)
+	if num and num >= 0 then
+		targetWalkSpeed = num
+		gameOverrideSpeed = nil
+		local humanoid = getHumanoid()
+		if wsEnabled and humanoid then
+			setSpeed(humanoid, getActiveTargetSpeed())
+		end
+		saveSettings()
+	end
+	textBox.Text = tostring(targetWalkSpeed)
+end))
+
+-- Safe Mode Range TextBox Input
+trackConnection(rangeBox.FocusLost:Connect(function()
+	if isDestroyed then return end
+	local num = tonumber(rangeBox.Text)
+	if num and num >= 0 then
+		safeModeRange = num
+		isBeastNearby = checkBeastProximity()
+		gameOverrideSpeed = nil
+		local humanoid = getHumanoid()
+		if wsEnabled and humanoid then
+			setSpeed(humanoid, getActiveTargetSpeed())
+		end
+		saveSettings()
+	end
+	rangeBox.Text = tostring(safeModeRange)
+end))
+
+-- Safe Mode Speed TextBox Input
+trackConnection(safeSpeedBox.FocusLost:Connect(function()
+	if isDestroyed then return end
+	local num = tonumber(safeSpeedBox.Text)
+	if num and num >= 0 then
+		safeModeSpeed = num
+		gameOverrideSpeed = nil
+		local humanoid = getHumanoid()
+		if wsEnabled and humanoid then
+			setSpeed(humanoid, getActiveTargetSpeed())
+		end
+		saveSettings()
+	end
+	safeSpeedBox.Text = tostring(safeModeSpeed)
+end))
+
+-- Beast WalkSpeed TextBox Input
+trackConnection(beastWsBox.FocusLost:Connect(function()
+	if isDestroyed then return end
+	local num = tonumber(beastWsBox.Text)
+	if num and num >= 0 then
+		beastWalkSpeed = num
+		gameOverrideSpeed = nil
+		local humanoid = getHumanoid()
+		if wsEnabled and humanoid then
+			setSpeed(humanoid, getActiveTargetSpeed())
+		end
+		saveSettings()
+	end
+	beastWsBox.Text = tostring(beastWalkSpeed)
+end))
+
+-- Beast Step Height TextBox Input
+trackConnection(beastStepBox.FocusLost:Connect(function()
+	if isDestroyed then return end
+	local num = tonumber(beastStepBox.Text)
+	if num and num >= 0 then
+		beastStepHeight = num
+		saveSettings()
+	end
+	beastStepBox.Text = tostring(beastStepHeight)
+end))
+
+-- Beast Step Toggle Button
+trackConnection(beastStepBtn.MouseButton1Click:Connect(function()
+	if isDestroyed then return end
+	beastStepEnabled = not beastStepEnabled
+
+	if beastStepEnabled then
+		beastStepBtn.Text = "Beast Step: Active"
+		beastStepBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+	else
+		beastStepBtn.Text = "Beast Step: Paused"
+		beastStepBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+	end
+	saveSettings()
+end))
+
+-- Survivor Step Height TextBox Input
+trackConnection(survStepBox.FocusLost:Connect(function()
+	if isDestroyed then return end
+	local num = tonumber(survStepBox.Text)
+	if num and num >= 0 then
+		survStepHeight = num
+		saveSettings()
+	end
+	survStepBox.Text = tostring(survStepHeight)
+end))
+
+-- Survivor Step Toggle Button
+trackConnection(survStepBtn.MouseButton1Click:Connect(function()
+	if isDestroyed then return end
+	survStepEnabled = not survStepEnabled
+
+	if survStepEnabled then
+		survStepBtn.Text = "Surv Step: Active"
+		survStepBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+	else
+		survStepBtn.Text = "Surv Step: Paused"
+		survStepBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+	end
+	saveSettings()
+end))
+
+-- WalkSpeed Toggle Button
+trackConnection(wsToggleBtn.MouseButton1Click:Connect(function()
+	if isDestroyed then return end
+	wsEnabled = not wsEnabled
+	local humanoid = getHumanoid()
+
+	if wsEnabled then
+		wsToggleBtn.Text = "WS: Active"
+		wsToggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+		gameOverrideSpeed = nil
+		if humanoid then
+			setSpeed(humanoid, getActiveTargetSpeed())
+		end
+	else
+		wsToggleBtn.Text = "WS: Paused"
+		wsToggleBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+		gameOverrideSpeed = nil
+		if humanoid then
+			setSpeed(humanoid, DEFAULT_WALKSPEED)
+		end
+	end
+	saveSettings()
+end))
+
+-- Safe Mode Toggle Button
+trackConnection(safeModeBtn.MouseButton1Click:Connect(function()
+	if isDestroyed then return end
+	safeModeEnabled = not safeModeEnabled
+	isBeastNearby = checkBeastProximity()
+	gameOverrideSpeed = nil
+
+	if safeModeEnabled then
+		safeModeBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+	else
+		safeModeBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+	end
+	updateSafeModeButtonLabel()
+
+	local humanoid = getHumanoid()
+	if wsEnabled and humanoid then
+		setSpeed(humanoid, getActiveTargetSpeed())
+	end
+	saveSettings()
+end))
+
+-- Fullbright Toggle Button
+trackConnection(fullbrightBtn.MouseButton1Click:Connect(function()
+	if isDestroyed then return end
+	fullbrightEnabled = not fullbrightEnabled
+
+	if fullbrightEnabled then
+		fullbrightBtn.Text = "Fullbright: Active"
+		fullbrightBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+		applyFullbright()
+	else
+		fullbrightBtn.Text = "Fullbright: Paused"
+		fullbrightBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+		restoreLighting()
+	end
+	saveSettings()
+end))
+
+-- Auto Hack Toggle Button
+trackConnection(autoHackBtn.MouseButton1Click:Connect(function()
+	if isDestroyed then return end
+	autoHackEnabled = not autoHackEnabled
+
+	if autoHackEnabled then
+		autoHackBtn.Text = "Auto Hack: Active"
+		autoHackBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+	else
+		autoHackBtn.Text = "Auto Hack: Paused"
+		autoHackBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+	end
+	saveSettings()
+end))
+
+-- Character Spawn / Respawn
+trackConnection(LocalPlayer.CharacterAdded:Connect(function(character)
+	lastSeenSpeed = nil
+	gameOverrideSpeed = nil
+	isBeastNearby = false
+	local humanoid = character:WaitForChild("Humanoid")
+	task.wait()
+	if wsEnabled and not isDestroyed then
+		setSpeed(humanoid, getActiveTargetSpeed())
+	end
+end))
+
+-- Main Loop (Throttled to ~10 Hz for WS/SafeMode/RoleStep/Fullbright-Fog/UI and every 0.7s for ESP sync)
+local tickTimer = 0
+local espTimer = 0
+trackConnection(RunService.Heartbeat:Connect(function(dt)
+	if isDestroyed then return end
+
+	tickTimer = tickTimer + dt
+	if tickTimer >= 0.1 then
+		tickTimer = 0
+		if fullbrightEnabled then
+			enforceFullbright()
+		end
+		isBeastNearby = checkBeastProximity()
+		local char = LocalPlayer.Character
+		local humanoid = getHumanoid()
+		local rootPart = getRootPart(char)
+		if humanoid then
+			stepWalkSpeed(humanoid)
+			if rootPart and (beastStepEnabled or survStepEnabled) then
+				tryRoleStepOver(char, humanoid, rootPart)
+			end
+			if not isMinimized then
+				local shownTarget = getActiveTargetSpeed()
+				local rounded = math.floor(humanoid.WalkSpeed * 10) / 10
+				local beastSpeed = getBeastWalkSpeed()
+				local beastText = beastSpeed and tostring(beastSpeed) or "--"
+				local nextText = "Target: " .. tostring(shownTarget) .. " | Cur: " .. tostring(rounded) .. " | Beast: " .. beastText
+				if nextText ~= lastStatusText then
+					lastStatusText = nextText
+					statusLabel.Text = nextText
+				end
+			end
+		end
+	end
+
+	espTimer = espTimer + dt
+	if espTimer >= 0.7 then
+		espTimer = 0
+		refreshPlayersAndBeastESP()
+		refreshComputerESP()
+		refreshExitESP()
+	end
+end))
